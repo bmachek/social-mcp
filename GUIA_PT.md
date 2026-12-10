@@ -209,6 +209,19 @@ Serviços que ficam a correr:
 As portas estão ligadas só a `127.0.0.1` de propósito: nada fica exposto
 diretamente à internet. O acesso passa pelo proxy com HTTPS (secção 7).
 
+### 4.4b Atalho sem Docker (para testar depressa)
+Se só quer ver a coisa a funcionar hoje, no seu computador, sem instalar Docker:
+
+```bash
+cp .env.example .env
+nano .env                 # preencher META_ACCESS_TOKEN, IG_USER_ID, FB_PAGE_ID, PUBLIC_BASE_URL
+bash arrancar.sh
+```
+
+O script cria o ambiente Python, instala as dependências e abre a interface em
+`http://localhost:3225`. Diz-lhe logo no início o que falta no `.env`.
+(Continua a precisar do `PUBLIC_BASE_URL` em HTTPS para o Instagram — ver 7.1.)
+
 ### 4.5 Testar
 ```bash
 curl -s localhost:3225 | head -5        # interface web responde
