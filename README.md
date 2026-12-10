@@ -2,6 +2,10 @@
 
 [![ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/W7X2240HF4)
 
+> **Português:** este projeto foi adaptado para gerir e agendar **Instagram Stories
+> e Facebook Stories**, com fuso `Europe/Lisbon`, histórico, anti-duplicados e uma
+> interface web simples em português. Comece por **[GUIA_PT.md](GUIA_PT.md)**.
+
 A self-hosted MCP server that gives Claude the ability to manage your Instagram and Facebook Page — post photos, carousels, and Reels, schedule posts, pull engagement analytics, and run an autopilot that plans and queues two weeks of content from your photo inbox in one go.
 
 You drop files into a folder, ask Claude what to post and when, and it handles the rest: staging, uploading, archiving, and scheduling. Everything runs on your own machine; no third-party service touches your tokens or your media.
@@ -13,14 +17,27 @@ You drop files into a folder, ask Claude what to post and when, and it handles t
 **Post immediately**
 - Photo to Instagram feed + Story
 - Photo to Facebook Page feed + Story
+- **Story-only** to Instagram, to the Facebook Page, or to both at once (photo *or* video)
 - Both platforms at once (one command, file archived once)
 - Carousel (2–10 photos) to IG, FB, or both
 - Reel / video to IG, FB, or both
 - Cross-post to Facebook Groups
 
 **Schedule for later**
-- Any of the above, at a specific time or relative (`in 2h`, `tomorrow at 19:30`)
+- Any of the above, at a specific time or relative (`in 2h`, `amanhã 19:30`)
+- Dedicated Story scheduling (`schedule_instagram_local_story`, `schedule_facebook_local_story`, `schedule_local_story_dual`)
+- Edit `caption`/time in place (`edit_scheduled_post`, `reschedule_scheduled_post`)
+- Timezone `Europe/Lisbon` by default (`SCHEDULER_TZ`)
 - Persistent scheduler survives container restarts
+
+**Histórico e anti-duplicados**
+- Every publication logged to `data/history.jsonl` (SHA-256, platforms, ok/fail)
+- Same file refused twice on the same platform unless `force=true`
+- Same file refused twice in the queue (`already_scheduled`)
+
+**Interface web simples (PT)**
+- `http://<host>:3225` — upload, publish now, schedule, reschedule, cancel, history
+- Optional `UI_TOKEN`; bind it behind HTTPS
 
 **Analytics**
 - Account-level reach, engagement, followers (IG and FB)
@@ -152,8 +169,18 @@ data/
 ├── public/          # transient: nginx serves staged files here
 ├── posted/          # archived after successful publish, by date
 │   └── YYYY-MM-DD/
-└── scheduler/       # APScheduler SQLite jobstore
+├── scheduler/       # APScheduler SQLite jobstore (survives restarts)
+└── history.jsonl    # publication log + SHA-256 fingerprints (dedup)
 ```
+
+| File | Purpose |
+|---|---|
+| `server.py` | MCP tools (posting, Stories, scheduling, history) |
+| `meta_client.py` | Graph API client (v25.0) |
+| `scheduler.py` | APScheduler + SQLite, `Europe/Lisbon` |
+| `history.py` | JSONL history + duplicate detection |
+| `webui.py` | Simple Portuguese web UI (stdlib only, port 3225) |
+| `GUIA_PT.md` | Guia completo em Português de Portugal |
 
 ---
 
@@ -177,6 +204,11 @@ data/
 | `post_facebook_local_video(filename, caption)` | FB Page video from inbox |
 | `post_facebook_local_reel(filename, description)` | FB Page Reel from inbox |
 | `post_local_reel_dual(filename, caption, share_to_feed)` | Reel to both platforms |
+| `post_instagram_local_story(filename, force)` | **Story IG** (foto ou vídeo), sem feed |
+| `post_facebook_local_story(filename, force)` | **Story FB** (foto ou vídeo), sem feed |
+| `post_local_story_dual(filename, force)` | **Story IG + FB** de uma vez |
+| `check_duplicate(filename)` | Diz se o ficheiro já foi publicado (por plataforma) |
+| `story_music_info()` | Explica a limitação oficial da música nas Stories |
 
 ### Scheduling
 
@@ -189,10 +221,29 @@ data/
 | `schedule_instagram_local_reel(filename, when, caption, share_to_feed)` | Queue an IG Reel |
 | `schedule_facebook_local_video(filename, when, caption)` | Queue a FB video post |
 | `schedule_facebook_local_reel(filename, when, description)` | Queue a FB Reel |
-| `list_scheduled_posts()` | Show pending jobs |
+| `schedule_instagram_local_story(filename, when)` | Queue an IG Story |
+| `schedule_facebook_local_story(filename, when)` | Queue a FB Story |
+| `schedule_local_story_dual(filename, when)` | Queue an IG+FB Story |
+| `schedule_local_photo_dual(filename, when, caption, ...)` | Queue a photo on both platforms |
+| `list_scheduled_posts()` | Show pending jobs (sorted, with timezone) |
+| `get_scheduled_post(job_id)` | Show one job |
+| `edit_scheduled_post(job_id, when, caption)` | Change the time and/or caption |
+| `reschedule_scheduled_post(job_id, when)` | Change only the time |
 | `cancel_scheduled_post(job_id)` | Remove a pending job |
 
-`when` accepts `in 2h`, `in 1d`, or an ISO timestamp (Europe/Berlin if naive).
+`when` accepts `in 2h`, `in 1d`, `tomorrow 19:30`, `amanhã 19:30`, `hoje 19:30`,
+or an ISO timestamp (Europe/Lisbon if naive; override with `SCHEDULER_TZ`).
+
+### Histórico
+
+| Tool | What it does |
+|---|---|
+| `list_history(limit)` | Last publications (file, SHA-256, platforms, ok/fail), Europe/Lisbon |
+| `check_duplicate(filename)` | Whether this content was already published, and whether it is queued |
+
+Every publication appends a line to `data/history.jsonl`. Posting the same file
+again on the same platform is refused (`error: "duplicate"`) unless you pass
+`force=true`. Scheduling the same file twice is refused (`already_scheduled`).
 
 ### Inbox
 
@@ -235,6 +286,12 @@ data/
 - **IG rate limit:** 50 posts per 24-hour rolling window. The server checks before each publish and refuses if the quota is full.
 - **Container polling:** IG requires a two-step create → publish flow with a status poll in between. Photos time out after 90 s; Reels after 600 s (both configurable in `.env`).
 - **Token lifetime:** Long-lived user tokens last ~60 days. Use `check_token_validity` to monitor, and re-exchange before expiry. See SETUP.md for the renewal curl command.
+- **Stories:** IG uses `media_type=STORIES` (photo or video) + publish; FB uploads the
+  photo/video unpublished then calls `/{page}/photo_stories` or `/{page}/video_stories`.
+  Stories last 24 h and cannot be edited after publishing.
+- **Música nas Stories:** não existe endpoint oficial para escolher músicas da
+  biblioteca do Instagram/Facebook, nem stickers, links, menções, sondagens ou
+  localização. A música tem de estar dentro do ficheiro de vídeo. Ver `GUIA_PT.md`.
 - **Errors:** Meta errors are surfaced verbatim — `code`, `error_subcode`, `message`, `fbtrace_id`, and the user-facing message — rather than being swallowed.
 
 ---

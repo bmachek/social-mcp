@@ -19,7 +19,7 @@ treated as "same scene, different shutter press" — i.e. burst dupes. Different
 angles of the same scene stay separate and surface as a clustered carousel.
 
 Slot allocator places posts at the configured times-of-day (default 12:00 and
-19:30 Europe/Berlin), spread evenly across the window. Posts in the past are
+19:30 Europe/Lisbon), spread evenly across the window. Posts in the past are
 never scheduled — the earliest slot is tomorrow's first time-of-day.
 """
 
@@ -41,9 +41,9 @@ import exif_reader
 import local_files
 
 log = logging.getLogger("instagram-mcp")
-TZ = ZoneInfo("Europe/Berlin")
+TZ = ZoneInfo("Europe/Lisbon")
 
-# Default best-time-of-day slots for a Europe/Berlin audience. These are
+# Default best-time-of-day slots for a Europe/Lisbon audience. These are
 # rules-of-thumb (lunch + evening); replace with per-user data once the
 # Insights loop has accumulated enough history.
 DEFAULT_SLOTS = ("12:00", "19:30")
@@ -98,10 +98,10 @@ _EXIF_DT_RE = re.compile(
 
 
 def _parse_exif_datetime(s: Any) -> dt.datetime | None:
-    """Parse an EXIF DateTimeOriginal string into an aware Europe/Berlin datetime.
+    """Parse an EXIF DateTimeOriginal string into an aware Europe/Lisbon datetime.
 
     EXIF timestamps are naive; we treat them as local time at the shooting
-    location, which for this user is Europe/Berlin in the overwhelming case.
+    location, which for this user is Europe/Lisbon in the overwhelming case.
     """
     if not isinstance(s, str):
         return None
