@@ -269,8 +269,24 @@ class MetaClient:
         return str(cid)
 
     async def create_ig_story_container(self, image_url: str) -> str:
-        """IG Story: same /media endpoint with media_type=STORIES, no caption."""
+        """IG Story (foto): same /media endpoint with media_type=STORIES, no caption."""
         return await self.create_ig_container(image_url=image_url, media_type="STORIES")
+
+    async def create_ig_story_video_container(self, video_url: str) -> str:
+        """IG Story (vídeo): media_type=STORIES com video_url.
+
+        A música tem de vir *dentro* do ficheiro de vídeo (a API oficial não
+        permite escolher música da biblioteca do Instagram). Ver GUIA_PT.md.
+        """
+        data: dict[str, Any] = {"media_type": "STORIES", "video_url": video_url}
+        page_token = await self.get_page_access_token()
+        payload = await self._request(
+            "POST", f"{self.ig_user_id}/media", data=data, token=page_token,
+        )
+        cid = payload.get("id")
+        if not cid:
+            raise MetaAPIError({"error": {"message": f"unexpected response: {payload}"}})
+        return str(cid)
 
     async def create_ig_carousel_item(self, image_url: str) -> str:
         """Per-child container for a carousel slide (is_carousel_item=true)."""
@@ -741,6 +757,21 @@ class MetaClient:
             "POST",
             f"{self.fb_page_id}/photo_stories",
             data={"photo_id": photo_id},
+            token=page_token,
+        )
+
+    async def post_fb_page_story_from_video(self, video_id: str) -> dict[str, Any]:
+        """Promote a previously-uploaded unpublished Page video into a Page Story.
+
+        Workflow: upload to /{page-id}/videos with published=false to obtain
+        video_id, then POST /{page-id}/video_stories?video_id=... to publish
+        it as a 24h Story. Requires pages_manage_posts scope on the page token.
+        """
+        page_token = await self.get_page_access_token()
+        return await self._request(
+            "POST",
+            f"{self.fb_page_id}/video_stories",
+            data={"video_id": video_id},
             token=page_token,
         )
 

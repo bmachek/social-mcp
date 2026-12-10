@@ -4,6 +4,9 @@ Wraps APScheduler's BackgroundScheduler with a SQLite jobstore so scheduled
 jobs survive container restarts. Jobs are dispatched into a fresh asyncio loop
 via `asyncio.run()` because BackgroundScheduler fires in worker threads while
 the post helpers in `server.py` are coroutines.
+
+Fuso horário: Europe/Lisbon por omissão (configurável via SCHEDULER_TZ).
+Todas as horas sem fuso explícito são interpretadas em Europe/Lisbon.
 """
 
 from __future__ import annotations
@@ -11,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import logging
+import os
 import pathlib
 import re
 from typing import Any
@@ -21,7 +25,11 @@ from apscheduler.schedulers.background import BackgroundScheduler
 
 log = logging.getLogger("instagram-mcp")
 
-TZ = ZoneInfo("Europe/Berlin")
+TZ_NAME = os.getenv("SCHEDULER_TZ", "Europe/Lisbon")
+try:
+    TZ = ZoneInfo(TZ_NAME)
+except Exception:
+    TZ = ZoneInfo("Europe/Lisbon")
 
 _scheduler: BackgroundScheduler | None = None
 
@@ -63,9 +71,16 @@ _ISO_FMTS = (
 )
 
 
-def parse_when(when: str) -> dt.datetime:
-    """Parse 'in 2h' / 'in 30m' / ISO timestamps into an aware datetime (Europe/Berlin).
+_NATURAL_RE = re.compile(
+    r"^(today|tomorrow|hoje|amanh[ãa]|amanha)\s+(?:at\s+|às\s+|as\s+)?(\d{1,2}):(\d{2})$",
+    re.I,
+)
 
+
+def parse_when(when: str) -> dt.datetime:
+    """Parse 'in 2h' / 'in 30m' / ISO timestamps into an aware datetime (Europe/Lisbon).
+
+    Aceita também 'tomorrow 19:30', 'amanhã 19:30', 'today 19:30', 'hoje 19:30'.
     Returns a timezone-aware datetime. Raises ValueError if the input is junk
     or already in the past.
     """
@@ -78,6 +93,13 @@ def parse_when(when: str) -> dt.datetime:
         unit = m.group(2).lower()
         seconds = _REL_UNITS[unit] * n
         run_at = now + dt.timedelta(seconds=seconds)
+    elif (nm := _NATURAL_RE.match(s)):
+        day_word = nm.group(1).lower()
+        hh, mm = int(nm.group(2)), int(nm.group(3))
+        if not (0 <= hh <= 23 and 0 <= mm <= 59):
+            raise ValueError(f"hora inválida em 'when'={s!r}; use HH:MM entre 00:00 e 23:59")
+        base = now.date() + (dt.timedelta(days=1) if day_word in ("tomorrow", "amanhã", "amanha") else dt.timedelta(0))
+        run_at = dt.datetime(base.year, base.month, base.day, hh, mm, tzinfo=TZ)
     else:
         run_at = None
         for fmt in _ISO_FMTS:
@@ -94,8 +116,8 @@ def parse_when(when: str) -> dt.datetime:
                     run_at = run_at.replace(tzinfo=TZ)
             except ValueError as e:
                 raise ValueError(
-                    f"cannot parse 'when'={s!r}; try 'in 2h', "
-                    "'2026-06-14 18:00', or an ISO 8601 timestamp"
+                    f"cannot parse 'when'={s!r}; try 'in 2h', 'tomorrow 19:30', "
+                    "'2026-06-14 18:00', or an ISO 8601 timestamp (Europe/Lisbon)"
                 ) from e
 
     if run_at <= now:
@@ -123,6 +145,10 @@ def run_async_job(target: str, kwargs: dict[str, Any]) -> None:
         "instagram_reel": server.post_instagram_local_reel,
         "facebook_video": server.post_facebook_local_video,
         "facebook_reel": server.post_facebook_local_reel,
+        # Stories dedicados (só Story, sem feed).
+        "instagram_story": server.post_instagram_local_story,
+        "facebook_story": server.post_facebook_local_story,
+        "story_dual": server.post_local_story_dual,
         # Cross-platform combined posts. One job hits both IG and FB and
         # archives the source file once at the end. Used by autopilot_commit.
         "cross_photo": server.post_local_photo_dual,

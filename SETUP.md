@@ -157,7 +157,12 @@ docker compose up -d --build
 
 This starts:
 - `instagram-mcp` — the MCP server on port `3224` (HTTP/streamable-http by default)
+- `instagram-mcp` — the simple web UI on port `3225` (`UI_ENABLED=false` to disable)
 - `instagram-mcp-files` — the nginx sidecar on port `3223`
+
+All three bind to `127.0.0.1` only; publish them through an HTTPS reverse proxy
+(Caddy/nginx) as shown in `GUIA_PT.md` §7. Open `http://localhost:3225` from the
+server (or over an SSH tunnel: `ssh -L 3225:localhost:3225 user@vps`).
 
 Verify both are up:
 
@@ -165,6 +170,10 @@ Verify both are up:
 docker compose ps
 docker compose logs instagram-mcp
 ```
+
+> **Português:** o guia completo, passo a passo, está em
+> **[GUIA_PT.md](GUIA_PT.md)** — credenciais Meta, Docker, VPS, ligação ao Arena
+> IA, música nas Stories e resolução de problemas.
 
 ---
 

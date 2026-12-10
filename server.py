@@ -1,13 +1,14 @@
 """FastMCP server exposing Meta Graph API publishing tools.
 
-Tools:
-- post_instagram_photo(image_url, caption, alt_text="")
-- post_facebook_photo(image_url, caption, published=True)
-- post_instagram_local_photo(filename, caption, alt_text="", also_story=True)
-- post_facebook_local_photo(filename, caption, also_story=True, group_ids=None)
-- list_pending_images()
-- get_image_metadata(filename)
-- show_image(filename, max_side=1536)
+Tools (resumo — ver README.md e GUIA_PT.md para a lista completa):
+- post_instagram_photo / post_facebook_photo (URL pública)
+- post_instagram_local_photo / post_facebook_local_photo (da pasta data/images/)
+- post_instagram_local_story / post_facebook_local_story (Story dedicada, foto ou vídeo)
+- post_local_photo_dual / post_local_story_dual (IG + FB de uma vez)
+- schedule_* (agendar para data/hora Europe/Lisbon) + list/get/edit/cancel/reschedule
+- list_pending_images / list_pending_videos / show_image
+- list_history / check_duplicate (histórico + anti-duplicados)
+- story_music_info (limitação oficial da música nas Stories)
 - check_token_validity()
 
 Resources:
@@ -35,6 +36,7 @@ from mcp.server.fastmcp.utilities.types import Image
 
 import autopilot
 import exif_reader
+import history as history_mod
 import local_files
 import scheduler
 from local_files import LocalFileError
@@ -103,6 +105,65 @@ def _err(prefix: str, e: Exception) -> dict[str, Any]:
     if isinstance(e, MetaAPIError):
         return {"ok": False, "error": prefix, "meta_api_error": e.to_dict()}
     return {"ok": False, "error": prefix, "detail": str(e)}
+
+
+def _duplicate_block(src: pathlib.Path, platform: str, force: bool) -> dict[str, Any] | None:
+    """Devolve um erro se este conteúdo já foi publicado nesta plataforma."""
+    if force:
+        return None
+    dup, _digest, prev = history_mod.is_duplicate(DATA_DIR, src, platform)
+    if dup:
+        return {
+            "ok": False,
+            "error": "duplicate",
+            "detail": (
+                f"Este conteúdo já foi publicado em {platform} "
+                f"(em {prev.get('ts') if prev else '?'}). "
+                "Use force=true apenas se quiser publicar de novo."
+            ),
+            "previous": prev,
+        }
+    return None
+
+
+def _record(kind: str, filename: str, src: pathlib.Path | None, platforms: list[str],
+            ok: bool, detail: dict[str, Any] | None = None,
+            digest: str | None = None) -> None:
+    """Grava no histórico. `digest` deve ser calculado ANTES de arquivar o ficheiro."""
+    if digest is None and src is not None:
+        try:
+            digest = history_mod.file_sha256(src)
+        except OSError:
+            digest = None
+    history_mod.append_record(DATA_DIR, {
+        "kind": kind,
+        "filename": filename,
+        "sha256": digest,
+        "platforms": platforms,
+        "ok": ok,
+        "detail": detail or {},
+    })
+
+
+def _already_scheduled(filenames: list[str]) -> list[str]:
+    """Ficheiros que já estão numa publicação agendada (para evitar duplicados)."""
+    try:
+        jobs = scheduler.get().get_jobs()
+    except Exception:
+        return []
+    wanted = set(filenames)
+    found: set[str] = set()
+    for j in jobs:
+        kw = ((j.kwargs or {}).get("kwargs") or {})
+        for key in ("filename", "filenames"):
+            val = kw.get(key)
+            if isinstance(val, str) and val in wanted:
+                found.add(val)
+            elif isinstance(val, list):
+                for v in val:
+                    if v in wanted:
+                        found.add(v)
+    return sorted(found)
 
 
 # ---------------------------------------------------------------------------
@@ -381,6 +442,29 @@ async def _post_ig_story(client: MetaClient, image_url: str) -> dict[str, Any]:
     }
 
 
+async def _post_ig_story_video(client: MetaClient, video_url: str) -> dict[str, Any]:
+    try:
+        container_id = await client.create_ig_story_video_container(video_url)
+    except Exception as e:
+        return _err("ig story video container create failed", e)
+    try:
+        status = await client.wait_for_container(
+            container_id, timeout_seconds=REEL_CONTAINER_TIMEOUT, poll_interval=REEL_CONTAINER_POLL,
+        )
+    except Exception as e:
+        return _err(f"ig story video container {container_id} did not finish", e)
+    try:
+        pub = await client.publish_ig_container(container_id)
+    except Exception as e:
+        return _err(f"ig story video publish failed for container {container_id}", e)
+    return {
+        "ok": True,
+        "media_id": pub.get("id"),
+        "container_id": container_id,
+        "container_final_status": status.status_code,
+    }
+
+
 async def _post_fb_story_from_file(client: MetaClient, file_path: pathlib.Path) -> dict[str, Any]:
     try:
         unpublished = await client.post_fb_page_photo_file(file_path=file_path, published=False)
@@ -394,6 +478,21 @@ async def _post_fb_story_from_file(client: MetaClient, file_path: pathlib.Path) 
     except Exception as e:
         return _err("fb story promote failed", e)
     return {"ok": True, "photo_id": photo_id, "story_id": story.get("id"), "raw": story}
+
+
+async def _post_fb_story_video_from_file(client: MetaClient, file_path: pathlib.Path) -> dict[str, Any]:
+    try:
+        unpublished = await client.post_fb_page_video_file(file_path=file_path, published=False)
+    except Exception as e:
+        return _err("fb story video unpublished upload failed", e)
+    video_id = unpublished.get("id")
+    if not video_id:
+        return {"ok": False, "error": "fb story video upload missing video id", "raw": unpublished}
+    try:
+        story = await client.post_fb_page_story_from_video(str(video_id))
+    except Exception as e:
+        return _err("fb story video promote failed", e)
+    return {"ok": True, "video_id": video_id, "story_id": story.get("id"), "raw": story}
 
 
 async def _post_to_fb_groups(
@@ -422,6 +521,7 @@ async def post_instagram_local_photo(
     caption: str = "",
     alt_text: str = "",
     also_story: bool = True,
+    force: bool = False,
 ) -> dict[str, Any]:
     """Publish a photo from the inbox to Instagram, optionally as a Story too.
 
@@ -436,6 +536,10 @@ async def post_instagram_local_photo(
         src = local_files.resolve_image(DATA_DIR, filename)
     except LocalFileError as e:
         return {"ok": False, "error": str(e)}
+    blocked = _duplicate_block(src, "instagram", force)
+    if blocked:
+        return blocked
+    digest = history_mod.file_sha256(src)
 
     try:
         token, _link, public_url = local_files.stage_for_serving(DATA_DIR, src, PUBLIC_BASE_URL)
@@ -464,6 +568,8 @@ async def post_instagram_local_photo(
         feed_result["served_url"] = public_url
         if story_result is not None:
             feed_result["story"] = story_result
+    _record("photo", filename, src, ["instagram"], bool(feed_result.get("ok")),
+            {"caption": caption, "story": bool((story_result or {}).get("ok"))}, digest=digest)
     return feed_result
 
 
@@ -523,6 +629,205 @@ async def post_facebook_local_photo(
         log.warning("archive failed for %s: %s", filename, e)
         out["archive_warning"] = str(e)
     return out
+
+
+# ---------------------------------------------------------------------------
+# Tools — Stories dedicadas (só Story, sem feed) — foto ou vídeo
+# ---------------------------------------------------------------------------
+
+
+@mcp.tool()
+async def post_instagram_local_story(
+    filename: str,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Publica um ficheiro da pasta data/images/ como Story do Instagram (foto ou vídeo).
+
+    Não publica no feed — só Story (24h). Vídeos devem ter 9:16 de preferência;
+    a música tem de vir dentro do ficheiro (a API não escolhe música — ver
+    story_music_info). Em caso de sucesso o ficheiro é arquivado em
+    data/posted/ e registado no histórico. Recusa duplicados salvo force=true.
+    """
+    if not PUBLIC_BASE_URL:
+        return {"ok": False, "error": "PUBLIC_BASE_URL not configured — set it in .env"}
+    try:
+        src = local_files.resolve_media(DATA_DIR, filename)
+    except LocalFileError as e:
+        return {"ok": False, "error": str(e)}
+    blocked = _duplicate_block(src, "instagram", force)
+    if blocked:
+        return blocked
+    digest = history_mod.file_sha256(src)
+    is_vid = local_files.is_video(src)
+    try:
+        token, _link, public_url = local_files.stage_for_serving(DATA_DIR, src, PUBLIC_BASE_URL)
+    except Exception as e:
+        return _err("staging file for serving failed", e)
+    log.info("post_instagram_local_story file=%s video=%s", filename, is_vid)
+    try:
+        async with _new_client() as client:
+            if is_vid:
+                result = await _post_ig_story_video(client, public_url)
+            else:
+                result = await _post_ig_story(client, public_url)
+    finally:
+        local_files.unstage(DATA_DIR, token)
+    result["source_filename"] = filename
+    result["kind"] = "video_story" if is_vid else "photo_story"
+    if result.get("ok"):
+        try:
+            result["archived_to"] = str(local_files.archive(DATA_DIR, src))
+        except Exception as e:
+            result["archive_warning"] = str(e)
+    _record("story", filename, src, ["instagram"], bool(result.get("ok")), {"result": result}, digest=digest)
+    return result
+
+
+@mcp.tool()
+async def post_facebook_local_story(
+    filename: str,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Publica um ficheiro da pasta data/images/ como Story da Página Facebook (foto ou vídeo).
+
+    Não publica no feed — só Story (24h). Upload direto, sem URL pública.
+    Em caso de sucesso o ficheiro é arquivado e registado no histórico.
+    Recusa duplicados salvo force=true.
+    """
+    try:
+        src = local_files.resolve_media(DATA_DIR, filename)
+    except LocalFileError as e:
+        return {"ok": False, "error": str(e)}
+    blocked = _duplicate_block(src, "facebook", force)
+    if blocked:
+        return blocked
+    digest = history_mod.file_sha256(src)
+    is_vid = local_files.is_video(src)
+    log.info("post_facebook_local_story file=%s video=%s", filename, is_vid)
+    async with _new_client() as client:
+        if is_vid:
+            result = await _post_fb_story_video_from_file(client, src)
+        else:
+            result = await _post_fb_story_from_file(client, src)
+    result["source_filename"] = filename
+    result["kind"] = "video_story" if is_vid else "photo_story"
+    if result.get("ok"):
+        try:
+            result["archived_to"] = str(local_files.archive(DATA_DIR, src))
+        except Exception as e:
+            result["archive_warning"] = str(e)
+    _record("story", filename, src, ["facebook"], bool(result.get("ok")), {"result": result}, digest=digest)
+    return result
+
+
+@mcp.tool()
+async def post_local_story_dual(
+    filename: str,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Publica o mesmo ficheiro como Story no Instagram E na Página Facebook, de uma vez.
+
+    Foto ou vídeo. Arquiva o ficheiro uma única vez no fim. Recusa duplicados
+    (por plataforma) salvo force=true. A música tem de vir dentro do vídeo.
+    """
+    if not PUBLIC_BASE_URL:
+        return {"ok": False, "error": "PUBLIC_BASE_URL not configured — set it in .env"}
+    try:
+        src = local_files.resolve_media(DATA_DIR, filename)
+    except LocalFileError as e:
+        return {"ok": False, "error": str(e)}
+    for plat in ("instagram", "facebook"):
+        blocked = _duplicate_block(src, plat, force)
+        if blocked:
+            return blocked
+    digest = history_mod.file_sha256(src)
+    is_vid = local_files.is_video(src)
+    try:
+        token, _link, public_url = local_files.stage_for_serving(DATA_DIR, src, PUBLIC_BASE_URL)
+    except Exception as e:
+        return _err("staging file for serving failed", e)
+    log.info("post_local_story_dual file=%s video=%s", filename, is_vid)
+    out: dict[str, Any] = {"source_filename": filename, "kind": "video_story" if is_vid else "photo_story"}
+    try:
+        async with _new_client() as client:
+            if is_vid:
+                out["instagram"] = await _post_ig_story_video(client, public_url)
+            else:
+                out["instagram"] = await _post_ig_story(client, public_url)
+        async with _new_client() as client:
+            if is_vid:
+                out["facebook"] = await _post_fb_story_video_from_file(client, src)
+            else:
+                out["facebook"] = await _post_fb_story_from_file(client, src)
+    finally:
+        local_files.unstage(DATA_DIR, token)
+    ok = bool((out.get("instagram") or {}).get("ok") or (out.get("facebook") or {}).get("ok"))
+    out["ok"] = ok
+    if ok:
+        try:
+            out["archived_to"] = str(local_files.archive(DATA_DIR, src))
+        except Exception as e:
+            out["archive_warning"] = str(e)
+    _record("story_dual", filename, src, ["instagram", "facebook"], ok, {"result": out}, digest=digest)
+    return out
+
+
+@mcp.tool()
+async def story_music_info() -> dict[str, Any]:
+    """Explica a limitação oficial da música nas Stories e a alternativa assistida.
+
+    A API oficial da Meta NÃO permite pesquisar nem escolher músicas da
+    biblioteca do Instagram/Facebook para Stories publicadas via API, nem
+    adicionar stickers, links, menções ou sondagens. Não existem endpoints
+    oficiais para isso — e não usamos endpoints não-oficiais.
+    Alternativa assistida: gravar/montar o vídeo já com a faixa de áudio
+    (ex.: ffmpeg) e publicar esse vídeo como Story via API; ou publicar via
+    API e, se precisar de música da biblioteca, recriar a Story manualmente
+    na app do Instagram.
+    """
+    return {
+        "ok": True,
+        "music_via_api": False,
+        "explanation": (
+            "A API oficial da Meta (Content Publishing API) não tem nenhum endpoint "
+            "para pesquisar ou selecionar músicas da biblioteca do Instagram/Facebook "
+            "para Stories. Também não suporta stickers, links, menções, sondagens ou "
+            "localização via API. Não inventamos funcionalidades nem usamos endpoints "
+            "não-oficiais."
+        ),
+        "assisted_alternative": (
+            "1) Monte o vídeo já com a música dentro do ficheiro (faixa de áudio) e "
+            "publique-o como Story de vídeo via API — a música viaja dentro do vídeo. "
+            "2) Se precisar mesmo da biblioteca da app, crie a Story manualmente na "
+            "app do Instagram (a Story publicada via API não pode ser editada depois "
+            "para adicionar música). Ver GUIA_PT.md, secção Música."
+        ),
+    }
+
+
+@mcp.tool()
+async def list_history(limit: int = 50) -> dict[str, Any]:
+    """Mostra o histórico de publicações (mais recente primeiro, Europe/Lisbon)."""
+    items = history_mod.load_history(DATA_DIR, limit=max(1, min(int(limit), 500)))
+    return {"ok": True, "count": len(items), "history_file": str(history_mod.history_path(DATA_DIR)), "items": items}
+
+
+@mcp.tool()
+async def check_duplicate(filename: str) -> dict[str, Any]:
+    """Verifica se um ficheiro da pasta já foi publicado no Instagram e/ou Facebook."""
+    try:
+        src = local_files.resolve_media(DATA_DIR, filename)
+    except LocalFileError as e:
+        return {"ok": False, "error": str(e)}
+    digest = history_mod.file_sha256(src)
+    return {
+        "ok": True,
+        "filename": filename,
+        "sha256": digest,
+        "published_instagram": history_mod.find_duplicate(DATA_DIR, digest, "instagram"),
+        "published_facebook": history_mod.find_duplicate(DATA_DIR, digest, "facebook"),
+        "already_scheduled": _already_scheduled([filename]),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -917,6 +1222,7 @@ async def post_local_photo_dual(
     alt_text: str = "",
     also_story_ig: bool = True,
     also_story_fb: bool = True,
+    force: bool = False,
 ) -> dict[str, Any]:
     """Publish one inbox photo to BOTH Instagram and the Facebook Page in one go.
 
@@ -932,6 +1238,11 @@ async def post_local_photo_dual(
         src = local_files.resolve_image(DATA_DIR, filename)
     except LocalFileError as e:
         return {"ok": False, "error": str(e)}
+    for plat in ("instagram", "facebook"):
+        blocked = _duplicate_block(src, plat, force)
+        if blocked:
+            return blocked
+    digest = history_mod.file_sha256(src)
 
     try:
         token, _link, public_url = local_files.stage_for_serving(DATA_DIR, src, PUBLIC_BASE_URL)
@@ -983,6 +1294,9 @@ async def post_local_photo_dual(
         except Exception as e:
             log.warning("archive failed for %s: %s", filename, e)
             out["archive_warning"] = str(e)
+    _record("photo_dual", filename, src, ["instagram", "facebook"], ok,
+            {"caption": caption, "ig_story": bool((out.get("instagram_story") or {}).get("ok")),
+             "fb_story": bool((out.get("facebook_story") or {}).get("ok"))}, digest=digest)
     return out
 
 
@@ -1422,6 +1736,14 @@ def _schedule(target: str, when: str, filenames: list[str], run_kwargs: dict[str
             local_files.resolve_media(DATA_DIR, fn)
         except LocalFileError as e:
             return {"ok": False, "error": str(e)}
+    dupes = _already_scheduled(filenames)
+    if dupes:
+        return {
+            "ok": False,
+            "error": "already_scheduled",
+            "detail": f"Ficheiro(s) já agendado(s): {', '.join(dupes)}. Cancele ou reagende a publicação existente em vez de duplicar.",
+            "filenames": dupes,
+        }
     try:
         run_at = scheduler.parse_when(when)
     except ValueError as e:
@@ -1438,6 +1760,7 @@ def _schedule(target: str, when: str, filenames: list[str], run_kwargs: dict[str
         "job_id": job.id,
         "target": target,
         "scheduled_for": run_at.isoformat(),
+        "timezone": scheduler.TZ_NAME,
         "run_kwargs": run_kwargs,
     }
 
@@ -1453,7 +1776,7 @@ async def schedule_instagram_local_photo(
     """Queue an IG feed post for later.
 
     `when` accepts 'in 30m', 'in 2h', 'in 1d', or an ISO timestamp like
-    '2026-06-14T18:00' / '2026-06-14 18:00' — all interpreted in Europe/Berlin
+    '2026-06-14T18:00' / '2026-06-14 18:00' — all interpreted in Europe/Lisbon
     if the timestamp has no timezone. Returns the job_id you can pass to
     `cancel_scheduled_post`.
     """
@@ -1552,6 +1875,53 @@ async def schedule_facebook_local_reel(
 
 
 @mcp.tool()
+async def schedule_instagram_local_story(
+    filename: str,
+    when: str,
+) -> dict[str, Any]:
+    """Agenda uma Story do Instagram (foto ou vídeo) para data/hora Europe/Lisbon.
+
+    `when`: 'in 2h', 'tomorrow 19:30', 'amanhã 19:30' ou '2026-06-14 18:00'.
+    """
+    return _schedule("instagram_story", when, [filename], {"filename": filename})
+
+
+@mcp.tool()
+async def schedule_facebook_local_story(
+    filename: str,
+    when: str,
+) -> dict[str, Any]:
+    """Agenda uma Story da Página Facebook (foto ou vídeo) para data/hora Europe/Lisbon."""
+    return _schedule("facebook_story", when, [filename], {"filename": filename})
+
+
+@mcp.tool()
+async def schedule_local_story_dual(
+    filename: str,
+    when: str,
+) -> dict[str, Any]:
+    """Agenda a mesma Story para Instagram E Facebook de uma vez (Europe/Lisbon)."""
+    return _schedule("story_dual", when, [filename], {"filename": filename})
+
+
+@mcp.tool()
+async def schedule_local_photo_dual(
+    filename: str,
+    when: str,
+    caption: str = "",
+    alt_text: str = "",
+    also_story_ig: bool = True,
+    also_story_fb: bool = True,
+) -> dict[str, Any]:
+    """Agenda foto no Instagram E Facebook de uma vez (Europe/Lisbon)."""
+    return _schedule(
+        "cross_photo", when, [filename],
+        {"filename": filename, "caption": caption, "alt_text": alt_text,
+         "also_story_ig": also_story_ig, "also_story_fb": also_story_fb},
+    )
+
+
+@mcp.tool()
 async def list_scheduled_posts() -> dict[str, Any]:
     """Return all jobs currently in the scheduler queue."""
     try:
@@ -1567,7 +1937,27 @@ async def list_scheduled_posts() -> dict[str, Any]:
             "target": (j.kwargs or {}).get("target"),
             "kwargs": (j.kwargs or {}).get("kwargs"),
         })
-    return {"ok": True, "count": len(out), "jobs": out}
+    out.sort(key=lambda x: x["next_run_time"] or "")
+    return {"ok": True, "count": len(out), "timezone": scheduler.TZ_NAME, "jobs": out}
+
+
+@mcp.tool()
+async def get_scheduled_post(job_id: str) -> dict[str, Any]:
+    """Mostra o detalhe de uma publicação agendada (ficheiro, hora, legenda)."""
+    try:
+        j = scheduler.get().get_job(job_id)
+    except Exception as e:
+        return _err("scheduler unavailable", e)
+    if j is None:
+        return {"ok": False, "error": f"job_id não encontrado: {job_id}"}
+    nrt = j.next_run_time
+    return {
+        "ok": True,
+        "job_id": j.id,
+        "next_run_time": nrt.isoformat() if nrt else None,
+        "target": (j.kwargs or {}).get("target"),
+        "kwargs": (j.kwargs or {}).get("kwargs"),
+    }
 
 
 @mcp.tool()
@@ -1578,6 +1968,106 @@ async def cancel_scheduled_post(job_id: str) -> dict[str, Any]:
     except Exception as e:
         return _err(f"could not remove job {job_id}", e)
     return {"ok": True, "removed": job_id}
+
+
+@mcp.tool()
+async def reschedule_scheduled_post(job_id: str, when: str) -> dict[str, Any]:
+    """Muda a data/hora de uma publicação agendada (Europe/Lisbon).
+
+    `when`: 'in 2h', 'tomorrow 19:30', 'amanhã 19:30' ou '2026-06-14 18:00'.
+    Mantém ficheiro e legenda; só muda a hora. Devolve o novo job_id.
+    """
+    sched = scheduler.get()
+    try:
+        j = sched.get_job(job_id)
+    except Exception as e:
+        return _err("scheduler unavailable", e)
+    if j is None:
+        return {"ok": False, "error": f"job_id não encontrado: {job_id}"}
+    try:
+        run_at = scheduler.parse_when(when)
+    except ValueError as e:
+        return {"ok": False, "error": str(e)}
+    target = (j.kwargs or {}).get("target")
+    run_kwargs = dict((j.kwargs or {}).get("kwargs") or {})
+    try:
+        sched.remove_job(job_id)
+    except Exception as e:
+        return _err(f"could not remove job {job_id}", e)
+    new_job = sched.add_job(
+        scheduler.run_async_job,
+        trigger="date",
+        run_date=run_at,
+        kwargs={"target": target, "kwargs": run_kwargs},
+        replace_existing=False,
+    )
+    return {
+        "ok": True,
+        "old_job_id": job_id,
+        "job_id": new_job.id,
+        "target": target,
+        "scheduled_for": run_at.isoformat(),
+        "timezone": scheduler.TZ_NAME,
+        "run_kwargs": run_kwargs,
+    }
+
+
+@mcp.tool()
+async def edit_scheduled_post(
+    job_id: str,
+    when: str | None = None,
+    caption: str | None = None,
+) -> dict[str, Any]:
+    """Edita uma publicação agendada: muda a hora (when) e/ou a legenda (caption).
+
+    Se passar só caption, mantém a hora atual. Se passar só when, mantém a
+    legenda. Devolve o novo job_id (o antigo é removido).
+    """
+    sched = scheduler.get()
+    try:
+        j = sched.get_job(job_id)
+    except Exception as e:
+        return _err("scheduler unavailable", e)
+    if j is None:
+        return {"ok": False, "error": f"job_id não encontrado: {job_id}"}
+    target = (j.kwargs or {}).get("target")
+    run_kwargs = dict((j.kwargs or {}).get("kwargs") or {})
+    if caption is not None:
+        if "caption" in run_kwargs:
+            run_kwargs["caption"] = caption
+        elif "description" in run_kwargs:
+            run_kwargs["description"] = caption
+        else:
+            return {"ok": False, "error": "Esta publicação não tem legenda editável (é uma Story). Use reschedule_scheduled_post para mudar só a hora."}
+    if when is not None:
+        try:
+            run_at = scheduler.parse_when(when)
+        except ValueError as e:
+            return {"ok": False, "error": str(e)}
+    else:
+        run_at = j.next_run_time
+        if run_at is None:
+            return {"ok": False, "error": "Publicação sem hora definida."}
+    try:
+        sched.remove_job(job_id)
+    except Exception as e:
+        return _err(f"could not remove job {job_id}", e)
+    new_job = sched.add_job(
+        scheduler.run_async_job,
+        trigger="date",
+        run_date=run_at,
+        kwargs={"target": target, "kwargs": run_kwargs},
+        replace_existing=False,
+    )
+    return {
+        "ok": True,
+        "old_job_id": job_id,
+        "job_id": new_job.id,
+        "target": target,
+        "scheduled_for": run_at.isoformat(),
+        "timezone": scheduler.TZ_NAME,
+        "run_kwargs": run_kwargs,
+    }
 
 
 @mcp.tool()
@@ -1720,4 +2210,22 @@ if __name__ == "__main__":
     if FB_GROUP_IDS_DEFAULT:
         log.info("FB_GROUP_IDS default: %s", FB_GROUP_IDS_DEFAULT)
     scheduler.init(SCHEDULER_DB)
+    # Interface web simples (opcional, UI_ENABLED=true por omissão em HTTP).
+    if os.getenv("UI_ENABLED", "true").lower() in ("1", "true", "yes") and MCP_TRANSPORT != "stdio":
+        try:
+            import threading
+
+            import webui
+
+            ui_port = int(os.getenv("UI_PORT", "3225"))
+            ui_host = os.getenv("UI_HOST", "0.0.0.0")
+            threading.Thread(
+                target=webui.serve,
+                kwargs={"host": ui_host, "port": ui_port},
+                daemon=True,
+                name="webui",
+            ).start()
+            log.info("web UI on http://%s:%d (Europe/Lisbon)", ui_host, ui_port)
+        except Exception:
+            log.exception("web UI failed to start (MCP continua a funcionar)")
     mcp.run(transport=MCP_TRANSPORT)
